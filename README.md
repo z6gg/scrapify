@@ -83,7 +83,9 @@ Scrapify isn't affiliated with Spotify or Anghami. It uses their web players thr
 
 ## License
 
-GPLv3, see [LICENSE](LICENSE).
+Copyright (C) 2026 z6
+
+Scrapify is free software under the [GNU General Public License](LICENSE), version 3 or later. You can use, change and share it, and versions you share have to stay open source under the same license. It comes without any warranty.
 
 ## Donations
 
