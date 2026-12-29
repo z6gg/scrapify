@@ -1,5 +1,6 @@
-playwright>=1.49.0
-rapidfuzz>=3.9.0
+# pinned: it decides which chromium ships, and a new one makes every update a full download
+playwright==1.64.1
+rapidfuzz>=3.9.0,<4
 psutil>=5.9.0
 
 # reading browser cookies off disk when Get Sessions can't read them live
