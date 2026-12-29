@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1
+
+- Updating from 1.5.1 is a small download again (about 70 MB instead of 400). 1.6.0 came with a newer, much bigger Chromium; this one has the same Chromium as 1.5.1
+- Everything new in 1.6.0 is included: [see its changes](https://github.com/z6gg/scrapify/releases/tag/v1.6.0)
+
 ## 1.6.0
 
 **Your answers about songs**
