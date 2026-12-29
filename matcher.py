@@ -120,6 +120,12 @@ _version_tag = re.compile(
 )
 
 
+def clear_caches():
+    """what a sync remembered about names. it can be a lot, and the next sync may be hours away"""
+    for cached in (has_arabic, _looks_franco, skeleton, normalize, _vowel_shape, _title_pair_score, _artist_pair_score):
+        cached.cache_clear()
+
+
 def strip_version_tags(title):
     # only remaster tags go, live or slowed means another recording
     stripped = _version_tag.sub("", title).strip()
@@ -173,8 +179,7 @@ def match_score(a, b, versions=True):
         if versions and _version_tags(a_title) != _version_tags(b_title):
             title_score = min(title_score, 60)
         return title_score
-    artist_score = _names_score(_names(a, "artist"), _names(b, "artist"),
-                                lambda x, y: _artist_pair_score(x, y, arabic_song))
+    artist_score = _artist_score(a, b, arabic_song)
     if title_score < _same_length_title_score and artist_score >= 87 and _same_length(a, b) \
             and (_title_overlap(a, b) or _close_spelling_match(a, b)):
         title_score = _same_length_title_score
@@ -206,7 +211,7 @@ def judge_features(a, b):
     """what the learned judge weighs for two songs (bench/train_model.py trains on these)"""
     arabic = _is_arabic_song(a) or _is_arabic_song(b)
     title = _names_score(_names(a, "title"), _names(b, "title"), lambda x, y: _title_pair_score(x, y, arabic)) / 100
-    artist = _names_score(_names(a, "artist"), _names(b, "artist"), lambda x, y: _artist_pair_score(x, y, arabic)) / 100
+    artist = _artist_score(a, b, arabic) / 100
     t_cross = _cross_best([_overlap_text(n) for n in _names(a, "title")], [_overlap_text(n) for n in _names(b, "title")])
     a_cross = _cross_best(_names(a, "artist"), _names(b, "artist"))
     gap = duration_gap(a, b)
@@ -246,6 +251,14 @@ def _arabic_titles_conflict(a, b):
             if wx and wy and (wx <= wy or wy <= wx):
                 return False
     return True
+
+
+def _artist_rules_out(a, b, threshold):
+    """whether the artists alone put the two under threshold, which is quick to tell: the lower of
+    title and artist is the score, and the learned judge only ever lifts one from _judge_floor up"""
+    if threshold < _judge_floor or not normalize(a["artist"]) or not normalize(b["artist"]):
+        return False
+    return _artist_score(a, b, _is_arabic_song(a) or _is_arabic_song(b)) < _judge_floor
 
 
 def _judge_says_same(a, b, artist_score):
@@ -412,6 +425,10 @@ def _names_score(a_names, b_names, pair_score):
     return max(pair_score(x, y) for x in a_names for y in b_names if x and y) if any(a_names) and any(b_names) else 0
 
 
+def _artist_score(a, b, arabic_song):
+    return _names_score(_names(a, "artist"), _names(b, "artist"), lambda x, y: _artist_pair_score(x, y, arabic_song))
+
+
 def _cross_script(x, y, arabic_song=False):
     # franco spellings of one word vary too much for plain fuzzy matching
     return arabic_song or has_arabic(x) != has_arabic(y) or _looks_franco(x) or _looks_franco(y)
@@ -448,6 +465,7 @@ def _spelling_score(x, y, arabic_song):
     return score if score == 100 or not arabic_song else min(score, 80)
 
 
+@lru_cache(maxsize=32768)
 def _title_pair_score(x, y, arabic_song=False):
     score = _spelling_score(x, y, arabic_song)
     if _cross_script(x, y, arabic_song):
@@ -455,6 +473,7 @@ def _title_pair_score(x, y, arabic_song=False):
     return score
 
 
+@lru_cache(maxsize=32768)
 def _artist_pair_score(x, y, arabic_song=False):
     score = _spelling_score(x, y, arabic_song)
     if _cross_script(x, y, arabic_song):
@@ -717,6 +736,8 @@ def match_pairs(source, dest, threshold=87, versions=True):
     scored = []
     for si, s in enumerate(pending):
         for di in rest:
+            if _artist_rules_out(s, dest[di], threshold):
+                continue
             score = match_score(s, dest[di], versions)
             if score >= threshold:
                 scored.append((score, _tie_break(s, dest[di]), si, di))
@@ -732,9 +753,3 @@ def match_pairs(source, dest, threshold=87, versions=True):
     return (pairs_out,
             [s for si, s in enumerate(pending) if si not in matched_src],
             [dest[di] for di in rest if di not in matched_dest])
-
-
-def pair_tracks(source, dest, threshold=87):
-    """(missing from dest, missing from source)"""
-    _pairs, src_left, dest_left = match_pairs(source, dest, threshold)
-    return src_left, dest_left

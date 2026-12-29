@@ -1,6 +1,7 @@
 """
-spotify client. replays the web player's own graphql requests (captured from a logged in page so
-they carry its auth), reading the page itself is the fallback for playlists
+spotify client. replays the web player's own graphql requests. they're learned from a logged in page
+and saved, so later runs send them without a browser (spotifydirect). when spotify refuses that, they
+go through the page like the first time, and reading the page itself is the fallback for playlists
 """
 
 import copy
@@ -11,6 +12,7 @@ import urllib.parse
 from pathlib import Path
 
 import browsersessioncommon as bsc
+import spotifydirect
 from matcher import best_match, find_many
 from browsersessioncommon import AuthError, PlaylistNotFoundError, RateLimitedError
 
@@ -31,6 +33,10 @@ selectors = {
 }
 # the search request's shape (no login in it), saved so later runs skip loading a search page
 _search_template_file = "spotify_search_template.json"
+# the player's other requests, for running without a browser. no login in it either
+_learned_file = "spotify_requests.json"
+_learned_headers = ("accept", "accept-language", "app-platform", "origin", "referer", "spotify-app-version", "user-agent")
+_edit_ops = ("addToPlaylist", "removeFromPlaylist", "moveItemsInPlaylist", "profileAttributes")
 # an artist's songs are read by paging a search for their name: one page shows ten or so of them,
 # this many pages of 50 show 150 or more
 _artist_pages, _artist_page_size = 6, 50
@@ -63,23 +69,84 @@ class SpotifyScraper(bsc.BrowserClient):
     session_file = "spotify_session.json"
     service = "Spotify"
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, direct=True, **kwargs):
         super().__init__(*args, **kwargs)
+        self._use_direct, self._direct = direct, None
+        self._forget_requests()
+        self._playlist_names = {}
+        self._user_name = None
+        self._light_page = None
+        self._artist_songs_cache = {}
+
+    def _forget_requests(self):
         # taken from the player's own requests
         self._api_url = self._api_headers = None
         self._api_hashes = {}
         self._bundle_url = None
         self._search_template = None
         self._playlist_template = None  # its fetchPlaylist request, replayed for any playlist
-        self._playlist_names = {}
-        self._light_page = None
         self._library_template = None  # its libraryV3 request, for listing playlists
-        self._artist_songs_cache = {}
 
     def __enter__(self):
         super().__enter__()
-        self._context.add_init_script(_hide_cookie_banner_js)
+        if self._use_direct:
+            self._start_direct()
         return self
+
+    def __exit__(self, *exc):
+        if self._use_direct:
+            self._save_requests()
+        if self._direct:
+            self._direct.close()
+            self._direct = None
+        return super().__exit__(*exc)
+
+    def _new_context(self):
+        context = super()._new_context()
+        context.add_init_script(_hide_cookie_banner_js)
+        return context
+
+    # ------------------------------------------------------- without a browser
+
+    def _start_direct(self):
+        # needs a run that learned the requests, and a saved login. without them the browser does it
+        cookies = spotifydirect.login_cookies(self.storage_state_file)
+        try:
+            saved = json.loads(Path(_learned_file).read_text(encoding="utf-8"))
+            url, headers = saved["url"], dict(saved["headers"])
+            playlist, hashes = saved["playlist"], dict(saved.get("hashes") or {})
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        # the login goes to this address, so only ever spotify's own
+        if not cookies or not str(url).startswith("https://api-partner.spotify.com/") or not playlist:
+            return
+        self._api_url, self._api_headers, self._api_hashes = url, headers, hashes
+        self._playlist_template, self._library_template = playlist, saved.get("library")
+        self._bundle_url = saved.get("bundle")
+        self._direct = spotifydirect.DirectApi(cookies, url, headers, self._parallel, self._pause,
+                                               self._t(20000) / 1000, self.log)
+
+    def _save_requests(self):
+        if not (self._api_url and self._api_headers and self._playlist_template):
+            return
+        learned = {"url": self._api_url,
+                   "headers": {k: v for k, v in self._api_headers.items() if k.lower() in _learned_headers},
+                   "hashes": {op: h for op, h in self._api_hashes.items() if op in _edit_ops},
+                   "bundle": self._bundle_url, "playlist": self._playlist_template, "library": self._library_template}
+        try:
+            text = json.dumps(learned)
+            path = Path(_learned_file)
+            if not path.exists() or path.read_text(encoding="utf-8") != text:
+                path.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+
+    def _leave_direct(self, why):
+        """the browser does the rest of this run and learns the requests again for the next one"""
+        self.log.info("Spotify: direct requests didn't work (%s), using the browser.", why)
+        self._direct.close()
+        self._direct = None
+        self._forget_requests()
 
     def _diagnose_failed_load(self, page, response, playlist_url):
         # AuthError or PlaylistNotFoundError when the page says which, else None
@@ -133,12 +200,7 @@ class SpotifyScraper(bsc.BrowserClient):
         if captured:
             req = captured[0]
             self._remember_api(req)
-            if not self._bundle_url:
-                try:
-                    self._bundle_url = page.evaluate(
-                        r"() => [...document.scripts].map(s => s.src).find(s => /web-player\.[0-9a-f]+\.js$/.test(s)) || null")
-                except Exception:
-                    pass
+            self._find_bundle(page)
             try:
                 body = json.loads(req.post_data)
             except ValueError:
@@ -150,6 +212,7 @@ class SpotifyScraper(bsc.BrowserClient):
                 page.close()
                 return tracks
             self.log.info("Spotify API read failed for %s, reading the page instead.", playlist_url)
+        self.read_gap = None
         return self._get_playlist_tracks_dom(page, response, playlist_url)
 
     def _fetch_playlist(self, body):
@@ -194,7 +257,8 @@ class SpotifyScraper(bsc.BrowserClient):
             })
         if skipped:
             self.log.info("Spotify playlist: skipped %d item(s) that aren't playable songs (podcasts or removed songs).", skipped)
-        if total and len(items) < total:
+        self.read_gap = max(0, (total or 0) - len(items))
+        if self.read_gap:
             self.log.warning("Spotify playlist reports %d items but only %d came back.", total, len(items))
         return tracks
 
@@ -291,6 +355,17 @@ class SpotifyScraper(bsc.BrowserClient):
     def list_playlists(self):
         """the playlists in the account's library, folders flattened. editable is whether this
         account can change its songs (its own, or a collaborative one)"""
+        if self._library_template is not None:
+            try:
+                return self._read_library()
+            except RateLimitedError:
+                raise
+            except Exception as e:
+                self.log.info("Spotify: the saved library request failed (%s), learning it again.", e)
+                self._library_template = None
+        return self._read_library()
+
+    def _read_library(self):
         template = self._library_template
         if template is None:
             page = self._context.new_page()
@@ -335,6 +410,14 @@ class SpotifyScraper(bsc.BrowserClient):
 
     # -------------------------------------------------------------- api calls
 
+    def _find_bundle(self, page):
+        if not self._bundle_url:
+            try:
+                self._bundle_url = page.evaluate(
+                    r"() => [...document.scripts].map(s => s.src).find(s => /web-player\.[0-9a-f]+\.js$/.test(s)) || null")
+            except Exception:
+                pass
+
     def _remember_api(self, req):
         skip = {"content-length", "cookie", "host", "accept-encoding"}
         self._api_url = req.url
@@ -346,13 +429,23 @@ class SpotifyScraper(bsc.BrowserClient):
         except Exception:
             pass
 
-    def _api_post(self, body):
+    def _api_post(self, body, change=False):
+        if self._direct:
+            try:
+                return self._direct.post(body, change)
+            except spotifydirect.DirectError as e:
+                self._leave_direct(e)
+                if isinstance(e, spotifydirect.StaleError):
+                    raise  # the page would refuse the same body, the caller learns it again
+                if not self._learn_from_player():
+                    raise RuntimeError("couldn't reach Spotify's player") from e
         # the token lasts about an hour, a 401 takes a fresh one and retries once. a 429 waits and
         # retries once, a second one stops the sync
         post = lambda: self._context.request.post(self._api_url, data=json.dumps(body), headers=self._api_headers,
                                                   timeout=self._t(20000))
         resp = post()
-        if resp.status == 401 and self._refresh_api_auth():
+        if resp.status == 401 and self._learn_from_player():
+            self.log.info("Spotify: the session token expired mid run, took a fresh one.")
             resp = post()
         if resp.status == 429:
             self._back_off(resp.headers.get("retry-after"))
@@ -370,6 +463,13 @@ class SpotifyScraper(bsc.BrowserClient):
         """several posts side by side from a player origin page, None for any that failed"""
         if not bodies:
             return []
+        if self._direct:
+            try:
+                return self._read_answers(bodies, self._direct.post_many(bodies))
+            except spotifydirect.DirectError as e:
+                self._leave_direct(e)
+                if isinstance(e, spotifydirect.StaleError) or not self._learn_from_player():
+                    return [None] * len(bodies)
         if self._light_page is None:
             self._light_page = self._context.new_page()
             # any page on the player's origin will do, robots.txt loads instantly
@@ -380,9 +480,13 @@ class SpotifyScraper(bsc.BrowserClient):
                        and not k.lower().startswith("sec-")}
             raw = self._fetch_many(self._light_page, [(self._api_url, {"method": "POST", "headers": headers,
                                                                      "body": json.dumps(b)}) for b in bodies])
-            if attempt == 0 and any(status == 401 for status, _ in raw) and self._refresh_api_auth():
+            if attempt == 0 and any(status == 401 for status, _ in raw) and self._learn_from_player():
+                self.log.info("Spotify: the session token expired mid run, took a fresh one.")
                 continue
             break
+        return self._read_answers(bodies, raw)
+
+    def _read_answers(self, bodies, raw):
         results = []
         for body, (status, text) in zip(bodies, raw):
             try:
@@ -396,16 +500,17 @@ class SpotifyScraper(bsc.BrowserClient):
             results.append(data)
         return results
 
-    def _refresh_api_auth(self):
+    def _learn_from_player(self):
+        # a fresh token, and where the player's script is
         page = self._context.new_page()
         try:
             with page.expect_request(lambda r: "pathfinder" in r.url, timeout=self._t(20000)) as info:
                 page.goto("https://open.spotify.com/", wait_until="domcontentloaded")
             self._remember_api(info.value)
-            self.log.info("Spotify: the session token expired mid run, took a fresh one.")
+            self._find_bundle(page)
             return True
         except Exception as e:
-            self.log.warning("Spotify: couldn't refresh the expired session token: %s", e)
+            self.log.warning("Spotify: couldn't get a session token from the player: %s", e)
             return False
         finally:
             page.close()
@@ -413,18 +518,33 @@ class SpotifyScraper(bsc.BrowserClient):
     def _op_hash(self, op):
         if op in self._api_hashes:
             return self._api_hashes[op]
-        if not self._bundle_url:
-            raise RuntimeError("web player script not found")
-        text = self._context.request.get(self._bundle_url, timeout=self._t(30000)).text()
+        text = None
+        if self._direct and self._bundle_url:
+            try:
+                text = self._direct.get_text(self._bundle_url)
+            except spotifydirect.DirectError as e:
+                self._leave_direct(e)
+        if text is None:
+            if not self._bundle_url:
+                self._learn_from_player()
+            if not self._bundle_url:
+                raise RuntimeError("web player script not found")
+            text = self._context.request.get(self._bundle_url, timeout=self._t(30000)).text()
         for name, h in re.findall(r'"(\w+)","(?:query|mutation)","([0-9a-f]{64})"', text):
             self._api_hashes.setdefault(name, h)
         if op not in self._api_hashes:
             raise RuntimeError(f"no hash for {op} in the web player script")
         return self._api_hashes[op]
 
-    def _api_call(self, op, variables):
-        return self._api_post({"variables": variables, "operationName": op,
-                               "extensions": {"persistedQuery": {"version": 1, "sha256Hash": self._op_hash(op)}}})
+    def _api_call(self, op, variables, change=True):
+        def send():
+            return self._api_post({"variables": variables, "operationName": op,
+                                   "extensions": {"persistedQuery": {"version": 1, "sha256Hash": self._op_hash(op)}}},
+                                  change=change)
+        try:
+            return send()
+        except spotifydirect.StaleError:
+            return send()  # refused before doing anything, and the hash is read fresh now
 
     # --------------------------------------------------------------- searching
 
@@ -532,9 +652,46 @@ class SpotifyScraper(bsc.BrowserClient):
 
     # ---------------------------------------------------------------- writing
 
+    def _without_browser(self, what, do):
+        """what do(direct api) returns, or None when the browser has to. once spotify may have done it,
+        do raises something else than DirectError, so it's never done twice"""
+        if not self._direct:
+            return None
+        try:
+            return do(self._direct)
+        except spotifydirect.DirectError as e:
+            self.log.info("Spotify: %s without the browser didn't work (%s), using it.", what, e)
+            return None
+
+    def _user(self):
+        # the account's user name, which its library is filed under
+        if not self._user_name:
+            me = (self._api_call("profileAttributes", {}, change=False).get("data") or {}).get("me") or {}
+            me = me.get("profile") or {}
+            self._user_name = me.get("username") or urllib.parse.unquote(str(me.get("uri") or "").rpartition("user:")[2])
+        if not self._user_name or not self._direct:  # the lookup itself may have needed the browser
+            raise spotifydirect.DirectError("couldn't read the account's name")
+        return self._user_name
+
     def create_playlist(self, name):
-        # clicked, not called: the public api rate limits the player's token and the player's own
-        # create call is a two step protobuf exchange
+        url = self._without_browser("creating a playlist", lambda api: self._create_direct(api, name))
+        return url or self._create_clicking(name)
+
+    def _create_direct(self, api, name):
+        user = self._user()  # first, so nothing is made when this fails
+        playlist_id = api.create_playlist(name)
+        playlist_url = f"https://open.spotify.com/playlist/{playlist_id}"
+        try:
+            api.add_to_library(user, playlist_id)
+        except spotifydirect.DirectError:
+            raise  # refused, so it shows up nowhere and the browser can make a proper one
+        except RuntimeError as e:
+            self.log.warning("Spotify: created %s but couldn't confirm it's in your library: %s", playlist_url, e)
+        self._playlist_names[playlist_id] = name
+        self.log.info("Spotify: created playlist '%s' (%s)", name, playlist_url)
+        return playlist_url
+
+    def _create_clicking(self, name):
         page = self._context.new_page()
         try:
             page.goto("https://open.spotify.com/", wait_until="domcontentloaded")
@@ -557,7 +714,19 @@ class SpotifyScraper(bsc.BrowserClient):
             page.close()
 
     def rename_playlist(self, playlist_url, name):
-        # the player's edit details dialog, like create_playlist
+        playlist_id = playlist_id_of(playlist_url)
+
+        def direct(api):
+            api.rename_playlist(playlist_id, name)
+            return True
+        if self._without_browser("renaming a playlist", direct):
+            self.log.info("Spotify: renamed %s to '%s'", playlist_url, name)
+        else:
+            self._rename_clicking(playlist_url, name)
+        self._playlist_names[playlist_id] = name
+
+    def _rename_clicking(self, playlist_url, name):
+        # the player's edit details dialog
         page = self._context.new_page()
         try:
             page.goto(playlist_url, wait_until="domcontentloaded")
@@ -573,6 +742,15 @@ class SpotifyScraper(bsc.BrowserClient):
             page.close()
 
     def delete_playlist(self, playlist_url):
+        def direct(api):
+            api.delete_playlist(self._user(), playlist_id_of(playlist_url))
+            return True
+        if self._without_browser("deleting a playlist", direct):
+            self.log.info("Spotify: deleted %s", playlist_url)
+        else:
+            self._delete_clicking(playlist_url)
+
+    def _delete_clicking(self, playlist_url):
         # the playlist's ... menu, Delete, then Delete again in the dialog it asks with
         page = self._context.new_page()
         try:

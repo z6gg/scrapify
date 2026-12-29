@@ -34,7 +34,6 @@ pill_width, pill_height, pill_radius = 32, 26, 6
 # rows to raise each glyph by: tk draws them a little low. 1 puts the ✕ and □ bottom on the tab
 # letters' baseline; the minimize dash, 2 rows thin, is dead center without it
 glyph_lift = {"minimize": 0, "maximize": 1, "close": 1}
-glyph_ink = 11  # how wide the glyphs' visible part is, centered in their cell
 fade_steps, fade_ms = 4, 18
 close_red = "#c42b1c"
 

@@ -224,7 +224,7 @@ def _fmt(t):
 
 
 def run_replay(set_name, verbose):
-    filename, artists, arabic_queries = sets[set_name]
+    _file, artists, arabic_queries = sets[set_name]
     rec = Recorder(load_recording(set_name))
     s2a, a2s = sources(rec, artists, arabic_queries)
     results = {}
@@ -284,7 +284,7 @@ def run_parity(set_name):
     """matcher.find_many (the batched lookups a sync uses) must pick exactly
     what find_in_catalog picks one song at a time."""
     import matcher
-    filename, artists, arabic_queries = sets[set_name]
+    _file, artists, arabic_queries = sets[set_name]
     rec = Recorder(load_recording(set_name))
     s2a, a2s = sources(rec, artists, arabic_queries)
     key = lambda h: h and (h.get("id") or h.get("uri"))
@@ -429,7 +429,7 @@ def record(set_name):
     from anghamiclient import AnghamiClient
     from spotifyscraper import SpotifyScraper
     import sysutil
-    filename, artists, arabic_queries = sets[set_name]
+    _file, artists, arabic_queries = sets[set_name]
     data = load_recording(set_name)
     with sync_playwright() as pw:
         with AnghamiClient(pw, storage_state_file=os.path.join(sysutil.data_dir(), "anghami_session.json"), debug_dumps=False) as ag, \

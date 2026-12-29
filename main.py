@@ -24,7 +24,7 @@ from playwright.sync_api import sync_playwright
 import browsersessioncommon as bsc
 import choices
 from anghamiclient import AnghamiClient
-from matcher import choice_key, match_pairs, pair_tracks, track_key
+from matcher import clear_caches, choice_key, match_pairs, track_key
 from browsersessioncommon import AuthError, PlaylistNotFoundError
 from spotifyscraper import SpotifyScraper
 from version import version
@@ -82,6 +82,8 @@ default_config = {
     "pause_while_running": [],
     "pause_while_fullscreen": False,
     "show_browser": False,
+    "spotify_direct": True,  # false goes back to doing all of spotify in the browser
+    "anghami_direct": True,  # and this all of anghami
     "debug_dumps": False,
     "sync_timeout_multiplier": 1.0,
     "notifications": True,  # every notification
@@ -134,16 +136,22 @@ def missing_sessions(config):
     return [platform_names[p] for p in platform_names if not bsc.session_file_logged_in(platform_names[p], config[p]["storage_state_file"])]
 
 
-def make_client(platform, playwright, config):
+def _browser_options(config):
+    return {"headless": not config.get("show_browser", False),
+            "optimization_flags": {k: config.get(f"opt_{k}", on) for k, on in bsc.default_browser_flags.items()}}
+
+
+def make_client(platform, playwright, config, browser=None):
     client_cls = SpotifyScraper if platform == "spotify" else AnghamiClient
+    # with the browser window shown, everything happens in it
+    direct = config.get(f"{platform}_direct", True) and not config.get("show_browser", False)
     return client_cls(
         playwright,
         storage_state_file=config[platform]["storage_state_file"],
-        headless=not config.get("show_browser", False),
         debug_dumps=config.get("debug_dumps", False),
         timeout_multiplier=config.get("sync_timeout_multiplier", 1.0),
-        optimization_flags={k: config.get(f"opt_{k}", on) for k, on in bsc.default_browser_flags.items()},
         request_speed=config.get("request_speed", bsc.default_request_speed),
+        browser=browser, direct=direct, **_browser_options(config),
     )
 
 
@@ -159,6 +167,10 @@ def exclusion_keys(track):
 
 def is_excluded(track, excluded):
     return bool(excluded) and any(k in excluded for k in exclusion_keys(track))
+
+
+# removing this many songs at once, when it's also more than this share of the playlist, is asked first
+many_removals, many_removals_share = 10, 0.25
 
 
 def _emit(kind, **data):
@@ -197,21 +209,59 @@ def _pair_remembered(source, dest, known):
             [d for i, d in enumerate(dest) if i not in used_dest])
 
 
-def diff_and_apply(pair_name, source_tracks, dest_tracks, dest_client, threshold, dest_url, dest_label, dry_run=False,
-                   mode="automatic", source_label=""):
-    """returns the songs' outcomes, for the activity feed"""
-    data = choices.load()
-    known, rejected = choices.known(dest_label, data), choices.rejected(dest_label, data)
-    source_left, dest_left = _pair_remembered(source_tracks, dest_tracks, known)
-    to_add, to_remove = pair_tracks(source_left, dest_left, threshold)
+def _held_back(count, total, label, whole_read, confirm):
+    """why this many songs shouldn't be removed from a playlist of total songs, None when it's fine.
+    confirm() asks the user, None when nobody is there to ask"""
+    if not count:
+        return None
+    songs = f"{count} song{'s' if count != 1 else ''}"
+    if not whole_read:
+        return f"Kept {songs} on {label}: a playlist couldn't be read completely, so they may not really be gone"
+    if count < many_removals or count <= total * many_removals_share:
+        return None
+    if confirm is None:
+        return f"Kept {songs} on {label}: that's a lot to remove at once. Sync it yourself to confirm"
+    return None if confirm() else f"Kept {songs} on {label}, you chose not to remove them"
+
+
+def _split_songs(source, dest, threshold, known, rejected):
+    """(swaps, to add, to remove). swaps are (song, what dest has instead)"""
+    source, dest = _pair_remembered(source, dest, known)
+    pairs, to_add, to_remove = match_pairs(source, dest, threshold)
     # another version of the same song (live vs studio) is only swapped when the exact one exists,
     # or every sync would remove the close one and fail to add the exact one
     swaps, to_add, to_remove = match_pairs(to_add, to_remove, threshold, versions=False)
+    # an answer goes over how alike the names are: a song the user picked replaces the one that only
+    # looks right, and one they said is another song is taken out
+    to_swap = []
+    for found, other_version in ((pairs, False), (swaps, True)):
+        for s, d in found:
+            key = choice_key(s)
+            if key in known or other_version and (d.get("uri") or d.get("id")) not in rejected.get(key, ()):
+                to_swap.append((s, d))
+            elif (d.get("uri") or d.get("id")) in rejected.get(key, ()):
+                to_add.append(s)
+                to_remove.append(d)
+    return to_swap, to_add, to_remove
+
+
+def diff_and_apply(pair_name, source_tracks, dest_tracks, dest_client, threshold, dest_url, dest_label, dry_run=False,
+                   mode="automatic", held_back=lambda count: None):
+    """returns the songs' outcomes, for the activity feed, and how many new questions there are.
+    held_back(count) says why that many songs shouldn't be removed, or None"""
+    data = choices.load()
+    known, rejected = choices.known(dest_label, data), choices.rejected(dest_label, data)
+    swaps, to_add, to_remove = _split_songs(source_tracks, dest_tracks, threshold, known, rejected)
+    ignored = choices.ignored(dest_label, data)
+    skipped = len(to_add)
+    to_add = [t for t in to_add if choice_key(t) not in ignored]
+    skipped -= len(to_add)
+    if skipped:
+        log.info("[%s] Left out %d song(s) you chose to ignore", pair_name, skipped)
+    replaced = []  # other versions the exact song took the place of
     log.info("[%s] +%s: %d, -%s: %d, version swaps to try: %d",
              pair_name, dest_label, len(to_add), dest_label, len(to_remove), len(swaps))
-    rows, questions = [], 0
-    if not dry_run:
-        choices.clear_weak(pair_name, dest_label)  # last sync's closest-match offers, nobody took them
+    rows, asked, unmatched = [], [], set()
 
     if swaps:
         swap_src = [s for s, _d in swaps]
@@ -228,8 +278,9 @@ def diff_and_apply(pair_name, source_tracks, dest_tracks, dest_client, threshold
                 rows.append(_row("kept", s, d, f"Only a different version is on {dest_label}, kept it"))
             else:
                 if not dry_run:
-                    to_remove.append(d)
-                rows.append(_row("added", s, info.get("hit"), f"Replaced '{d['title']}' with the exact version"))
+                    replaced.append(d)
+                rows.append(_row("added", s, info.get("hit"), f"Replaced '{d['title']}' with " + (
+                    "the song you picked" if info.get("remembered") else "the exact version")))
 
     details = []
     if dry_run:
@@ -243,6 +294,8 @@ def diff_and_apply(pair_name, source_tracks, dest_tracks, dest_client, threshold
                         extra={"feed": False})
     details += [{}] * (len(to_add) - len(details))
     for t, info in zip(to_add, details):
+        if id(t) in failed_ids:
+            unmatched.add(choice_key(t))
         hit, closest = info.get("hit"), info.get("closest")
         if info.get("error"):
             rows.append(_row("error", t, hit, info["error"]))
@@ -253,14 +306,21 @@ def diff_and_apply(pair_name, source_tracks, dest_tracks, dest_client, threshold
             else:
                 rows.append(_row("version", t, hit, f"Only a different version is on {dest_label}"))
         elif mode == "semi" and info.get("unsure") and closest:
-            if not dry_run and choices.add_pending(pair_name, dest_label, t, closest, info.get("score")):
-                questions += 1
+            asked.append((t, closest, info.get("score"), False))
             rows.append(_row("unsure", t, closest, "Is this the same song? Answer at the top of the feed"))
         else:
             near = closest if info.get("score", 0) >= 40 else None
-            if mode == "semi" and near and not dry_run:
-                choices.add_pending(pair_name, dest_label, t, near, info.get("score"), weak=True)
+            asked.append((t, near, info.get("score") if near else None, True))
             rows.append(_row("missing", t, near, f"Possibly not on {dest_label}"))
+
+    questions = 0 if dry_run else choices.update_pending(pair_name, dest_label, asked, unmatched)
+
+    reason = held_back(len(to_remove))
+    if reason:
+        log.warning("[%s] %s", pair_name, reason, extra={"feed": False})
+        _emit("pair_note", pair=pair_name, note=reason)
+        to_remove = []
+    to_remove = to_remove + replaced
 
     if to_remove:
         if dry_run:
@@ -335,7 +395,7 @@ def _create_missing_playlist(pair, clients, confirm_create, summary, dry_run):
     return f"{source}_to_{target}"
 
 
-def _sync_pair(pair, direction, clients, config, summary, dry_run, confirm_create):
+def _sync_pair(pair, direction, clients, config, summary, dry_run, confirm_create, confirm_remove):
     name = pair["name"]
     if not (pair.get("spotify_playlist_url") and pair.get("anghami_playlist_url")):
         direction = _create_missing_playlist(pair, clients, confirm_create, summary, dry_run)
@@ -347,10 +407,11 @@ def _sync_pair(pair, direction, clients, config, summary, dry_run, confirm_creat
     retries = max(0, int(config.get("retry_attempts", 2)))
     for attempt in range(retries + 1):
         try:
-            tracks = {}
+            tracks, gaps = {}, {}
             for platform in (source, dest):
                 excluded = set(pair.get(f"excluded_{platform}", []))
                 read = clients[platform].get_playlist_tracks(pair[f"{platform}_playlist_url"])
+                gaps[platform] = clients[platform].read_gap
                 tracks[platform] = [t for t in read if not is_excluded(t, excluded)]
             if not tracks[source]:
                 # an empty read is far more likely a failed scrape than a playlist someone emptied
@@ -359,10 +420,32 @@ def _sync_pair(pair, direction, clients, config, summary, dry_run, confirm_creat
                 _emit("pair_end", pair=name, error=f"{platform_names[source]} read back no songs, so this pair "
                                                    "was skipped. Probably a failed read; it's tried again next sync.")
                 return
+            short = [p for p in (source, dest) if gaps[p]]
+            if short and attempt < retries:
+                raise RuntimeError(f"{gaps[short[0]]} songs of the {platform_names[short[0]]} playlist didn't come back")
+            if gaps[dest]:
+                # adding to a list that isn't whole would add songs it already has
+                message = (f"{gaps[dest]} songs of the {platform_names[dest]} playlist didn't come back, so nothing "
+                           "was changed. It's tried again next sync.")
+                log.error("[%s] %s", name, message, extra={"feed": False})
+                summary["errors"].append({"pair": name, "type": "other", "message": message})
+                _emit("pair_end", pair=name, error=message)
+                return
+
+            def held_back(count, total=len(tracks[dest]), whole=not any(g != 0 for g in gaps.values())):
+                label = platform_names[dest]
+                ask = confirm_remove and (lambda: confirm_remove(name, label, count, total))
+                if dry_run:
+                    ask = lambda: True
+                why = _held_back(count, total, label, whole, ask)
+                if why and ask is None:
+                    summary["held"].append({"pair": name, "count": count, "message": why})
+                return why
+
             rows, questions = diff_and_apply(
                 name, tracks[source], tracks[dest], clients[dest], config.get("match_threshold", 87),
                 pair[f"{dest}_playlist_url"], platform_names[dest], dry_run,
-                config.get("match_mode", "automatic"), platform_names[source])
+                config.get("match_mode", "automatic"), held_back)
             summary["questions"] = summary.get("questions", 0) + questions
             _emit("pair_end", pair=name, songs=rows, total=len(tracks[source]))
             return
@@ -392,12 +475,14 @@ def _sync_pair(pair, direction, clients, config, summary, dry_run, confirm_creat
             _emit("pair_end", pair=name, error=f"Sync failed after {attempt + 1} attempt(s): {e}")
 
 
-def main(direction=None, pair_names=None, dry_run=False, confirm_create=None):
+def main(direction=None, pair_names=None, dry_run=False, confirm_create=None, confirm_remove=None):
     """one sync pass, every run goes through here: the buttons, the tray, both automatic syncs.
     pair_names None means all. confirm_create(pair_name, platform_label) is asked before creating a
-    playlist for a blank link, without it (automatic runs) those pairs are skipped"""
+    playlist for a blank link, without it (automatic runs) those pairs are skipped.
+    confirm_remove(pair_name, platform_label, count, total) is asked before removing unusually many
+    songs, without it they stay"""
     summary = {"busy": False, "no_pairs": False, "no_pairs_selected": False, "missing_chromium": False,
-               "missing_sessions": [], "created": [], "errors": []}
+               "missing_sessions": [], "created": [], "errors": [], "held": []}
     lock = sysutil.SyncLock()
     if not lock.acquire():
         log.warning("Another sync is already running, skipping this one.")
@@ -405,14 +490,15 @@ def main(direction=None, pair_names=None, dry_run=False, confirm_create=None):
         return summary
     _emit("run_start", dry_run=dry_run)
     try:
-        _run(summary, direction, pair_names, dry_run, confirm_create)
+        _run(summary, direction, pair_names, dry_run, confirm_create, confirm_remove)
     finally:
         lock.release()
+        clear_caches()
         _emit("run_end", questions=summary.get("questions", 0))
     return summary
 
 
-def _run(summary, direction, pair_names, dry_run, confirm_create):
+def _run(summary, direction, pair_names, dry_run, confirm_create, confirm_remove):
     config = load_config()
     direction = direction or config.get("sync_direction", "spotify_to_anghami")
     if direction not in directions:
@@ -441,11 +527,13 @@ def _run(summary, direction, pair_names, dry_run, confirm_create):
         return
 
     with sync_playwright() as p:
-        with make_client("spotify", p, config) as sp, make_client("anghami", p, config) as ag:
+        # one chromium for both, spotify only opens a page in it when direct requests won't do
+        with bsc.SyncBrowser(p, **_browser_options(config)) as browser, \
+                make_client("spotify", p, config, browser) as sp, make_client("anghami", p, config, browser) as ag:
             clients = {"spotify": sp, "anghami": ag}
             try:
                 for pair in pairs:
-                    _sync_pair(pair, direction, clients, config, summary, dry_run, confirm_create)
+                    _sync_pair(pair, direction, clients, config, summary, dry_run, confirm_create, confirm_remove)
             except bsc.RateLimitedError:
                 log.error("Stopped this sync run early so the account isn't pushed any further.")
     log.info("Sync run complete.")
@@ -492,4 +580,6 @@ if __name__ == "__main__":
     elif "--daemon" in sys.argv:
         run_daemon(interval_minutes=cli_int("--interval", 30))
     else:
-        main(dry_run="--dry-run" in sys.argv)
+        def confirm_remove(pair, label, count, total):
+            return input(f"{pair}: remove {count} of the {total} songs on {label}? [y/N] ").strip().lower() == "y"
+        main(dry_run="--dry-run" in sys.argv, confirm_remove=confirm_remove if sys.stdin and sys.stdin.isatty() else None)

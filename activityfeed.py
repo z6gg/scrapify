@@ -3,7 +3,7 @@ the sync tab's activity feed: each sync as a card per playlist pair with a one l
 every song's outcome under it, instead of raw log lines. sync.log keeps the full detail.
 
 newest first. songs a semi-automatic sync wasn't sure about wait in a card pinned at the top
-with a yes and a no button. hovering a song's icon says what the icon means
+with a yes and a no button, and songs that weren't found can be given a link or ignored. hovering a song's icon says what the icon means
 """
 
 import os
@@ -13,11 +13,13 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 import accent
+import fonts
 from matcher import has_arabic, normalize
 
 # tags that were the stock blue, now the logo's green to purple
 gradient_tags = {"link", "icon_version", "icon_kept", "chip_version", "chip_kept"}
 gradient_steps = 24
+small_tags = {"sub", "summary", "note", "note_warn", "error_line", "dir", "pending_hint"}  # text in the small font
 
 # icon, what hovering it says, sort order in a card (problems first)
 statuses = {
@@ -95,7 +97,19 @@ def rtl_words(text):
         else:
             flush()
     flush()
-    return "".join(out)
+    # a left to right mark after each arabic word pins this order: with a font that has arabic and the
+    # spaces both, windows can lay a whole line out by itself and would turn it around once more
+    return "".join(t + "\u200e" if has_arabic(t) else t for t in out)
+
+
+def name_line(track):
+    """"title - artist" as one line, turned around when both are arabic (see ActivityFeed._names)"""
+    title, artist = track.get("title") or "?", track.get("artist")
+    if not artist:
+        return rtl_words(title)
+    if _reads_rtl(title) and _reads_rtl(artist):
+        title, artist = artist, title
+    return f"{rtl_words(title)} - {rtl_words(artist)}"
 
 
 def _gap(source, match):
@@ -143,9 +157,9 @@ class Tooltip:
 
 
 class ActivityFeed(tk.Frame):
-    def __init__(self, parent, on_answer=None, on_sync_now=None, load_pending=None, on_link=None):
+    def __init__(self, parent, on_answer=None, on_sync_now=None, on_link=None, on_choices=None):
         super().__init__(parent, bd=0, highlightthickness=0)
-        self.on_answer, self.on_sync_now, self.load_pending = on_answer, on_sync_now, load_pending
+        self.on_answer, self.on_sync_now, self.on_choices = on_answer, on_sync_now, on_choices
         # on_link(service, pair, key, song) asks for the song's link on service, True once it's saved
         self.on_link = on_link
         self.items = []  # newest first: {"type": "run", ...} or {"type": "note", ...}
@@ -161,6 +175,8 @@ class ActivityFeed(tk.Frame):
                       "icon": tkfont.Font(self, family="Segoe UI Symbol" if "Segoe UI Symbol" in families else face,
                                           size=10, weight="bold"),
                       "big": tkfont.Font(self, family=face, size=11, weight="bold")}
+        self.fonts.update({f"arabic_{name}": fonts.arabic(self.fonts[name]) for name in ("body", "bold", "small")})
+        self._unfolded = set()  # which of the lists of questions is shown whole
         self.text = tk.Text(self, wrap="word", state="disabled", cursor="arrow", bd=0, relief="flat",
                             highlightthickness=1, padx=14, pady=10, font=self.fonts["body"], takefocus=0)
         self.scrollbar = None
@@ -168,9 +184,15 @@ class ActivityFeed(tk.Frame):
         self.tooltip = Tooltip(self)
         self.tooltip.font = self.fonts["small"]
         self._widgets = []  # embedded buttons, rebuilt with every render
+        self._drawing = []  # text and tags waiting to go in, see _insert
+        self._links = {}  # a link's own tag -> what clicking it does
+        self._link_count = 0
+        self._drawn = None  # the items under the top one as they're drawn now
+        self._corner = None  # the icon that opens the list of choices
         self._configure_tags()
         self.text.bind("<MouseWheel>", lambda e: self.tooltip.hide(), add="+")
         self.text.bind("<Leave>", lambda e: self.tooltip.hide(), add="+")
+        self.text.tag_bind("link", "<Button-1>", self._link_clicked)
 
     def attach_scrollbar(self, scrollbar):
         self.scrollbar = scrollbar
@@ -187,6 +209,7 @@ class ActivityFeed(tk.Frame):
                             highlightcolor=border, selectbackground=select_bg, inactiveselectbackground=select_bg)
         self.tooltip.colors = {"bg": palette[dark]["tip_bg"], "fg": fg, "border": palette[dark]["tip_border"]}
         self._configure_tags()
+        self._place_corner()
         self.render()
 
     def _configure_tags(self):
@@ -221,6 +244,9 @@ class ActivityFeed(tk.Frame):
             t.tag_configure(f"chip_{status}", foreground=c.get(status, fg), font=f["small"])
             t.tag_bind(f"icon_{status}", "<Enter>", lambda e, s=status: self._show_tip(e, statuses[s][1]))
             t.tag_bind(f"icon_{status}", "<Leave>", lambda e: self.tooltip.hide())
+        for name in ("body", "bold", "small"):  # over whatever font the text around it has
+            t.tag_configure(f"arabic_{name}", font=f[f"arabic_{name}"])
+            t.tag_raise(f"arabic_{name}")
         for step in range(gradient_steps):  # created last, so above the tags they sit on
             t.tag_configure(f"grad_{step}", foreground=accent.hex_at(step / (gradient_steps - 1)))
             t.tag_raise(f"grad_{step}")
@@ -297,7 +323,7 @@ class ActivityFeed(tk.Frame):
 
     def set_pending(self, pending, answered=0):
         self.pending, self.answered = list(pending or []), answered
-        self.render()
+        self.render(top_only=True)
 
     def clear(self):
         self.items = [item for item in self.items if item["type"] == "run" and not item["done"]]
@@ -305,39 +331,85 @@ class ActivityFeed(tk.Frame):
 
     # ------------------------------------------------------------- drawing
 
-    def render(self):
+    def render(self, top_only=False):
+        """draws the feed. top_only when just the questions or the newest card changed: the older cards
+        stay as they are, a long history takes a while to draw"""
         t = self.text
         top = t.yview()[0]
+        rest = [id(item) for item in self.items[1:]]
+        top_only = top_only and self._drawn == rest
         self.tooltip.hide()
         t.configure(state="normal")
-        t.delete("1.0", "end")
+        if top_only:
+            t.delete("1.0", "older")
+            gone = [tag for tag in self._links if not t.tag_ranges(tag)]
+        else:
+            t.delete("1.0", "end")
+            gone = list(self._links)
+        for tag in gone:
+            del self._links[tag]
         for widget in self._widgets:
             widget.destroy()
         self._widgets = []
+        t.mark_set("pen", "1.0")
         first = True
         if self.pending or self.answered:
             self._render_pending()
             first = False
         if not self.items and not self.pending and not self.answered:
-            t.insert("end", "Nothing yet. Sync results show up here, newest first.", ("empty",))
-        for item in self.items:
+            self._insert("Nothing yet. Sync results show up here, newest first.", "empty")
+        for i, item in enumerate(self.items[:1] if top_only else self.items):
+            if i == 1:
+                self._mark_older()
             if item["type"] == "note":
                 self._render_note(item, standalone=True, first=first)
             else:
                 self._render_run(item, first)
             first = False
+        if len(self.items) < 2 or top_only:
+            self._mark_older()
+        self._flush()
+        self._drawn = rest
         t.configure(state="disabled")
         t.yview_moveto(top)
 
     def _insert(self, text, *tags):
-        if text.strip() and any(t in gradient_tags for t in tags):
+        # collected and handed to tk in one go, a call for every bit of text is what made drawing slow
+        if has_arabic(text):
+            tags += ("arabic_bold" if "pair" in tags else "arabic_small" if small_tags.intersection(tags) else
+                     "arabic_body",)
+        elif text.strip() and any(t in gradient_tags for t in tags):
             # the logo's green to purple along the text, a letter at a time (a tag has one color)
             n = len(text)
             for i, ch in enumerate(text):
                 step = round(i / max(1, n - 1) * (gradient_steps - 1))
-                self.text.insert("end", ch, tags + (f"grad_{step}",))
+                self._drawing += (ch, tags + (f"grad_{step}",))
             return
-        self.text.insert("end", text, tags)
+        if text:
+            self._drawing += (text, tags)
+
+    def _flush(self):
+        if self._drawing:
+            self.text.insert("pen", *self._drawing)
+            self._drawing = []
+
+    def _mark_older(self):
+        # where the older cards start
+        self._flush()
+        self.text.mark_set("older", "pen")
+        self.text.mark_gravity("older", "left")
+
+    def _insert_link(self, text, action, *tags):
+        self._link_count += 1
+        tag = f"link_{self._link_count}"
+        self._links[tag] = action
+        self._insert(text, *tags, "link", tag)
+
+    def _link_clicked(self, event):
+        for tag in self.text.tag_names(f"@{event.x},{event.y}"):
+            if tag in self._links:
+                self._links[tag]()
+                return
 
     def _render_note(self, note, standalone=False, first=False):
         tags = ("note_warn" if note.get("warning") else "note",) + (("run_first",) if first else ())
@@ -362,7 +434,7 @@ class ActivityFeed(tk.Frame):
 
     def _render_pair(self, pair, dry_run):
         self._insert("\n")
-        self._insert(pair["name"] or "Playlist pair", "pair")
+        self._insert(rtl_words(pair["name"]) or "Playlist pair", "pair")
         if pair["source"]:
             self._insert(f"   {pair['source']} → {pair['dest']}", "dir")
         for note in pair["notes"]:
@@ -380,7 +452,8 @@ class ActivityFeed(tk.Frame):
         self._insert("\n")
         if not songs:
             total = pair.get("total")
-            self._insert(f"Already in sync{f', {total} songs' if total else ''}. Nothing to change.", "summary")
+            self._insert("Nothing else to change." if pair["notes"] else
+                         f"Already in sync{f', {total} songs' if total else ''}. Nothing to change.", "summary")
             return
         counts = {}
         for song in songs:
@@ -398,13 +471,11 @@ class ActivityFeed(tk.Frame):
         hidden = len(ordered) - len(shown)
         if hidden or (pair["expanded"] and len(ordered) > rows_shown):
             self._insert("\n")
-            tag = f"fold_{id(pair)}"
-            self._insert(f"Show {hidden} more" if hidden else "Show less", "link", tag)
-            self.text.tag_bind(tag, "<Button-1>", lambda e, p=pair: self._toggle(p))
+            self._insert_link(f"Show {hidden} more" if hidden else "Show less", lambda: self._toggle(pair))
 
     def _toggle(self, pair):
         pair["expanded"] = not pair["expanded"]
-        self.render()
+        self.render(top_only=bool(self.items) and pair in self.items[0].get("pairs", ()))
 
     def _names(self, track, title_tag, artist_tag, extra=()):
         # title and artist in tags of their own so tk draws them as separate runs: an arabic name then
@@ -463,7 +534,6 @@ class ActivityFeed(tk.Frame):
                     self._insert(text, "sub", *(("chip_error",) if kind == "error" else ()))
 
     def _render_pending(self):
-        t = self.text
         offers = [q for q in self.pending if q.get("weak")]
         questions = [q for q in self.pending if not q.get("weak")]
         n = len(questions)
@@ -472,34 +542,65 @@ class ActivityFeed(tk.Frame):
             self._insert("\n")
             self._insert("Scrapify wasn't sure these are the same song. Your answer is remembered and used on "
                          "every sync from now on.", "pending_hint")
+            self._answer_all(questions, ("Accept All", "yes", "Every one is the same song: add them all"),
+                             ("Deny All", "no", "None of them is the same song"))
         elif not offers:
             self._insert("All answered", "pending_head", "run_first")
             self._insert("\n")
             self._insert(f"{self.answered} answer{'s' if self.answered != 1 else ''} saved. They're used on the "
                          "next sync.", "pending_hint")
-        for item in questions:
+        for item in self._folded("questions", questions):
             self._render_choice(item, statuses["unsure"][0], "icon_unsure", "{} has: ",
                                 "Same song: add it", "Not the same song")
+        self._fold_link("questions", questions)
         if offers:
             self._insert("\n" if n else "")
             self._insert(f"Possibly missing  ·  {len(offers)}", "pending_head", *(("pending_gap",) if n else ("run_first",)))
             self._insert("\n")
-            self._insert("No match was found for these. Add the closest song if it's right. Leave them and "
-                         "nothing waits on it.", "pending_hint")
-            for item in offers:
+            self._insert("No match was found for these. Give a song's link to use that one, or ignore the song so it "
+                         "isn't looked for again. Both are remembered. Leave them and they're searched for on "
+                         "every sync.", "pending_hint")
+            self._answer_all(offers, ("Ignore All", "ignore", "Stop looking for all of these"))
+            for item in self._folded("offers", offers):
                 self._render_choice(item, statuses["missing"][0], "icon_missing", "closest on {}: ",
                                     "Add the closest song", "Don't add it")
+            self._fold_link("offers", offers)
         if self.on_sync_now and self.answered:
             self._insert("\n")
             if n:
                 self._insert(f"{self.answered} answered so far.  ", "sub")
-            self._insert("Sync now", "link", "sync_now")
-            t.tag_bind("sync_now", "<Button-1>", lambda e: self.on_sync_now())
+            self._insert_link("Sync now", self.on_sync_now)
+
+    def _folded(self, name, items):
+        return items if name in self._unfolded else items[:rows_shown]
+
+    def _fold_link(self, name, items):
+        if len(items) <= rows_shown:
+            return
+
+        def toggle():
+            self._unfolded ^= {name}
+            self.render(top_only=True)
+        self._insert("\n")
+        self._insert_link("Show less" if name in self._unfolded else f"Show {len(items) - rows_shown} more", toggle)
+
+    def _put_button(self, *args, **options):
+        button = self._button(*args, **options)
+        self._flush()
+        self.text.window_create("pen", window=button, padx=4, pady=1, align="center")
+
+    def _answer_all(self, items, *kinds):
+        # one click for the whole list, shown or folded away. each can be changed under song choices
+        if len(items) < 2 or not self.on_answer:
+            return
+        self._insert("\n", "buttons")
+        for text, how, tip in kinds:
+            self._put_button(text, lambda h=how: self.on_answer(items, h), primary=how == "yes", tip=tip)
+            self._insert(" ", "buttons")
 
     def _render_choice(self, item, icon, icon_tag, has_text, yes_tip, no_tip):
         """one song and the closest one found on the other platform, with a tick and a cross at the
         end of its line: the tick adds that song, the cross says it isn't the same"""
-        t = self.text
         source, candidate = item.get("source") or {}, item.get("candidate") or {}
         self._insert("\n", "row")
         self._insert(icon, "row", icon_tag)
@@ -507,23 +608,28 @@ class ActivityFeed(tk.Frame):
         self._names(source, "title", "artist", ("row",))
         if source.get("duration"):
             self._insert(f"  {_clock(source['duration'])}", "row", "muted")
-        self._insert("   ", "row")
-        for glyph, same, tip in (("✓", True, yes_tip), ("✗", False, no_tip)):
-            button = self._button(glyph, lambda i=item["id"], v=same: self.on_answer and self.on_answer(i, v),
-                                  primary=same, tip=tip)
-            t.window_create("end", window=button, padx=4, pady=1, align="center")
-            t.tag_add("row", "end-2c", "end-1c")
-            self._insert(" ", "row")
+        if candidate:
+            self._insert("   ", "row")
+            for glyph, how, tip in (("✓", "yes", yes_tip), ("✗", "no", no_tip)):
+                self._put_button(glyph, lambda h=how: self.on_answer and self.on_answer([item], h),
+                                 primary=how == "yes", tip=tip)
+                self.text.tag_add("row", "pen-1c", "pen")
+                self._insert(" ", "row")
         self._insert("\n", "sub")
-        self._insert(has_text.format(item.get("service", "")), "sub")
-        self._names(candidate, "mtitle", "martist", ("sub",))
+        if candidate:
+            self._insert(has_text.format(item.get("service", "")), "sub")
+            self._names(candidate, "mtitle", "martist", ("sub",))
+        else:
+            self._insert(f"nothing close on {item.get('service', '')}", "sub")
         if candidate.get("duration"):
             self._insert(f"  {_clock(candidate['duration'])}", "sub")
         if item.get("pair"):
-            self._insert(f"   ·   {item['pair']}", "sub")
+            self._insert(f"   ·   {rtl_words(item['pair'])}", "sub")
         if item.get("weak"):
             self._insert("   ·   ", "sub")
             self._link_action(item, item.get("pair"), item.get("service"))
+            self._insert("   ·   ", "sub")
+            self._insert_link("Ignore", lambda: self.on_answer and self.on_answer([item], "ignore"), "sub")
 
     def _link_action(self, song, pair, service):
         """"Give its link" on a song scrapify can't find: the user pastes the song's link on the other
@@ -535,9 +641,7 @@ class ActivityFeed(tk.Frame):
         if not (self.on_link and key and service):
             return
         source = song.get("source") or song  # a question carries the song under source, a feed row is it
-        tag = f"songlink_{id(song)}"
-        self._insert(f"Give its {service} link", "sub", "link", tag)
-        self.text.tag_bind(tag, "<Button-1>", lambda e: self._give_link(song, pair, service, key, source))
+        self._insert_link(f"Give its {service} link", lambda: self._give_link(song, pair, service, key, source), "sub")
 
     def _give_link(self, song, pair, service, key, source):
         self.tooltip.hide()
@@ -640,9 +744,40 @@ class ActivityFeed(tk.Frame):
             cache[key] = ImageTk.PhotoImage(image.resize((w, h), Image.LANCZOS), master=self)
         return cache[key]
 
-    def _button(self, label, command, primary=False, tip=None):
-        w, h = self._button_size(label)
-        images = {state: self._button_image(w, h, primary, state, label) for state in ("rest", "hover", "pressed")}
+    def _place_corner(self):
+        # over the feed's bottom right corner, clear of the scrollbar. made again for a new theme
+        if not self.on_choices:
+            return
+        if self._corner is not None:
+            self._corner.destroy()
+        side = round(30 * self._fonts_for_buttons()[3])
+        self._corner = self._button("", self.on_choices, tip="Song choices: see and change your answers",
+                                    images={s: self._corner_image(side, s) for s in ("rest", "hover", "pressed")})
+        self._widgets.remove(self._corner)  # stays through renders
+        self._corner.place(relx=1, rely=1, x=-round(side * 0.75), y=-round(side * 0.4), anchor="se")
+
+    def _corner_image(self, side, state):
+        """a list with a tick and a cross in front of its lines"""
+        from PIL import Image, ImageDraw, ImageTk
+        n, colors = side * 4, self._button_colors[self.dark]
+        image = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((0, 0, n - 1, n - 1), radius=n // 7, fill=colors["line"])
+        draw.rounded_rectangle((4, 4, n - 5, n - 5), radius=n // 7 - 4, fill=colors["fill" if state == "rest" else state])
+
+        def line(points, color):
+            draw.line([(x * n, y * n) for x, y in points], fill=color, width=round(n * 0.065), joint="curve")
+        line(((0.22, 0.36), (0.29, 0.43), (0.42, 0.28)), self.colors["added"])
+        line(((0.24, 0.58), (0.39, 0.73)), self.colors["error"])
+        line(((0.39, 0.58), (0.24, 0.73)), self.colors["error"])
+        for y in (0.36, 0.655):
+            line(((0.53, y), (0.79, y)), self.colors["fg"])
+        return ImageTk.PhotoImage(image.resize((side, side), Image.LANCZOS), master=self)
+
+    def _button(self, label, command, primary=False, tip=None, images=None):
+        if images is None:
+            w, h = self._button_size(label)
+            images = {state: self._button_image(w, h, primary, state, label) for state in ("rest", "hover", "pressed")}
         button = tk.Label(self.text, image=images["rest"], bg=self.colors.get("bg", "#fff"), bd=0,
                           highlightthickness=0, cursor="hand2")
         button._images = images  # a label doesn't keep its pictures alive

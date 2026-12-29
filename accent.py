@@ -58,24 +58,6 @@ def gradient_image(w, h):
 _images = {}
 
 
-def outline_pill(master, w, h, radius, width=1.5):
-    """an outlined rounded rectangle, the outline in the gradient (transparent inside); cached"""
-    key = ("pill", w, h, radius, width)
-    if key not in _images:
-        from PIL import Image, ImageDraw, ImageTk
-        big = 4
-        mask = Image.new("L", (w * big, h * big), 0)
-        draw = ImageDraw.Draw(mask)
-        draw.rounded_rectangle((0, 0, w * big - 1, h * big - 1), radius=radius * big, fill=255)
-        inset = int(width * big)
-        draw.rounded_rectangle((inset, inset, w * big - 1 - inset, h * big - 1 - inset),
-                               radius=max(0, radius * big - inset), fill=0)
-        image = gradient_image(w * big, h * big)
-        image.putalpha(mask)
-        _images[key] = ImageTk.PhotoImage(image.resize((w, h), Image.LANCZOS), master=master)
-    return _images[key]
-
-
 def filled_box(master, w, h, radius):
     key = ("box", w, h, radius)
     if key not in _images:

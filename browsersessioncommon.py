@@ -200,6 +200,31 @@ def launch_sync_browser(playwright, headless=True, optimization_flags=None):
     return playwright.chromium.launch(headless=headless, channel="chromium", args=args)
 
 
+class SyncBrowser:
+    """the chromium a run syncs in, started when a client first needs a page. share one between
+    clients on the same thread, each gets its own context in it so the logins stay apart"""
+
+    def __init__(self, playwright, headless=True, optimization_flags=None):
+        self._playwright, self._headless, self._flags = playwright, headless, optimization_flags
+        self._browser = None
+
+    def get(self):
+        if self._browser is None:
+            self._browser = launch_sync_browser(self._playwright, self._headless, self._flags)
+        return self._browser
+
+    def close(self):
+        b, self._browser = self._browser, None
+        if b is not None:
+            b.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 def _desktop_user_agent(version="149"):
     # headless says HeadlessChrome in its UA, which anghami refuses
     major = (version or "149").split(".")[0]
@@ -280,7 +305,8 @@ def fetch_many(page, requests, parallel=6, pause=0.0, service="The site", log=No
 
 
 class BrowserClient:
-    """what both platform clients share: a sync browser with the saved session loaded"""
+    """what both platform clients share: a sync browser with the saved session loaded,
+    opened the first time something asks for _context"""
 
     session_file = None
     block_assets = True
@@ -288,8 +314,9 @@ class BrowserClient:
 
     def __init__(self, playwright=None, storage_state_file=None, headless=True,
                  debug_dumps=False, timeout_multiplier=1.0, optimization_flags=None,
-                 request_speed=default_request_speed):
-        # pass a running sync_playwright() to share it between both clients (one per thread)
+                 request_speed=default_request_speed, browser=None):
+        # pass a running sync_playwright() to share it between both clients (one per thread), and a
+        # SyncBrowser to share the browser too
         self.storage_state_file = storage_state_file or self.session_file
         self._parallel, self._pause, self.recheck_wait = request_speeds.get(
             request_speed, request_speeds[default_request_speed])
@@ -300,7 +327,20 @@ class BrowserClient:
         self.log = logging.getLogger(self.__module__)
         self._playwright = playwright
         self._owns_playwright = playwright is None
-        self._browser = self._context = None
+        self._browser, self._owns_browser = browser, browser is None
+        self._open_context = None
+        # songs of the playlist read last that didn't come back: 0 is a whole read, None can't tell
+        self.read_gap = 0
+
+    @property
+    def _context(self):
+        if self._open_context is None:
+            self._open_context = self._new_context()
+        return self._open_context
+
+    def _new_context(self):
+        return new_sync_context(self._browser.get(), self.storage_state_file, self.headless,
+                                log=self.log.warning, block_assets=self.block_assets)
 
     def _t(self, ms):
         return int(ms * self.timeout_multiplier)
@@ -322,15 +362,17 @@ class BrowserClient:
         if self._owns_playwright:
             from playwright.sync_api import sync_playwright
             self._playwright = sync_playwright().start()
-        self._browser = launch_sync_browser(self._playwright, self.headless, self.optimization_flags)
-        self._context = new_sync_context(self._browser, self.storage_state_file, self.headless,
-                                         log=self.log.warning, block_assets=self.block_assets)
+        if self._owns_browser:
+            self._browser = SyncBrowser(self._playwright, self.headless, self.optimization_flags)
         return self
 
     def __exit__(self, *exc):
         try:
-            self._context.close()
-            self._browser.close()
+            context, self._open_context = self._open_context, None
+            if context is not None:
+                context.close()
+            if self._owns_browser:
+                self._browser.close()
         finally:
             if self._owns_playwright:
                 self._playwright.stop()

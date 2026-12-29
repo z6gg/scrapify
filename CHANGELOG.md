@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.6.0
+
+**Your answers about songs**
+
+- Song Choices, a new window behind the icon in the bottom right of the Activity feed, lists every yes, no, link and ignored song, and the questions still waiting. Search or filter them, change an answer, or forget it so the song is searched for again
+- Songs that weren't found are now listed at the top of the Activity feed in Automatic too, not only in Semi-automatic. Add the closest song, give the right one's link, or ignore the song so it isn't looked for again
+- Accept All and Deny All for the songs Scrapify asks about, and Ignore All for the ones it can't find
+- A yes, no or link now counts when syncing in the other direction too
+- A no now also takes out a song that was already in the playlist, and a yes or link replaces one that only looked right
+- Questions that no longer need an answer go away on their own. Renaming a pair keeps its questions and answers, and removing one drops its questions
+
+**Safer syncs**
+
+- A playlist that only partly loads can no longer get songs removed from the other side. Scrapify reads it again first, and if songs are still missing from the playlist being changed, it leaves that playlist alone until the next sync
+- Scrapify asks before removing 10 or more songs at once when that's over a quarter of the playlist. Automatic syncs keep those songs and notify you, until you sync yourself and confirm
+
+**Faster and lighter**
+
+- Syncing and editing playlists on Spotify and Anghami no longer need a browser most of the time. The first sync still opens one to learn how, and Scrapify goes back to it by itself whenever either site refuses
+- When a browser is needed, a sync opens one Chromium instead of two
+- Comparing big playlists is about 3 times faster, with the same matches as before
+- The Activity feed no longer redraws its whole history on every change, and Scrapify does less while it sits idle
+
+**Look**
+
+- Arabic names are drawn in a clearer, slightly bigger font (IBM Plex Sans Arabic, included with the app) in the Activity feed, the Manage tab and the song lists
+
+**Fixes**
+
+- An answer given while a sync runs is no longer lost
+- Excluding songs or editing a pair while a sync finishes no longer loses the change
+- A damaged answers file is set aside instead of being overwritten
+
 ## 1.5.1
 
 - Arabic song, artist and playlist names now show their words in the right order ("سلام الله", not "الله سلام") in the Activity feed, the Manage tab, the song list and the link dialog

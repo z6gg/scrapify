@@ -28,7 +28,7 @@
 - Creates the other playlist on the first sync if you leave its link empty
 - Exclude songs you never want touched
 - A Manage tab to browse both accounts' playlists and copy, move, reorder and merge songs yourself
-- An Activity feed of what happened to every song; in Semi-automatic mode it asks you about songs it isn't sure of
+- An Activity feed of what happened to every song; in Semi-automatic mode it asks you about songs it isn't sure of. Your answers are remembered, and **Song Choices** lets you change them
 - Sync on a timer, or in the background with the app closed; pauses while a game or fullscreen app runs
 - Updates itself, light and dark mode
 
@@ -51,7 +51,7 @@ Right-click a pair for Edit, Exclude Songs and Remove. The **Manage** tab edits 
 > [!WARNING]
 > Syncing searches much faster than a person would. **Settings > Request speed** sets the pace (**Balanced** by default). Faster potentially means higher risk of your account being rate limited or flagged. Consider **Safer** for a big first sync.
 
-Your settings, logins and log are in `%LOCALAPPDATA%\Scrapify` (**Settings > Open Folder**). The two `*_session.json` files there are your logins: don't share them.
+Your settings, logins and log are in `%LOCALAPPDATA%\Scrapify` (**Settings > Open Folder**). The `*_session.json` files there are your logins: don't share them.
 
 ## Uninstall
 

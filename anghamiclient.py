@@ -4,18 +4,24 @@ reading the page itself is the fallback for playlists
 """
 
 import base64
+import hashlib
 import json
 import re
 import struct
+import time
 import urllib.parse
+from pathlib import Path
 
 import browsersessioncommon as bsc
-from matcher import best_match, find_many, has_arabic, is_same_artist, match_pairs, match_score, normalize
-import time
-
 from browsersessioncommon import AuthError, PlaylistNotFoundError, RateLimitedError
+from directhttp import DirectError, Sender, net_errors
+from matcher import best_match, find_many, has_arabic, is_same_artist, match_pairs, match_score, normalize
 
 playlist_id_cache = "anghami_playlist_ids.json"
+# the gateway's address and session, for asking it without a browser. it's part of the login
+_gateway_file = "anghami_gateway_session.json"
+_gateway_headers = ("accept", "accept-language", "origin", "referer", "user-agent")
+_retry_refused = 7 * 24 * 3600  # when anghami only answers its page, this long until the next try
 selectors = {"track_row": "a.table-row", "track_title": ".cell-title span", "track_artist": ".cell-artist a"}
 _search_path = "/rest/v2/GETSearchResults.view"
 _artist_pages = 5  # pages of 20 songs read from an artist page, most played first
@@ -70,11 +76,113 @@ class AnghamiClient(bsc.BrowserClient):
     service = "Anghami"
     block_assets = False  # if its images fail the player thinks its cdn is down and reloads
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, direct=True, **kwargs):
         super().__init__(*args, **kwargs)
+        self._use_direct, self._direct = direct, None
+        self._refused = 0  # when anghami last turned down a request from outside its page
+        self._api_headers = {}
+        self._cookies = {}
         self._playlist_ids = {}
         self._artist_songs_cache = {}
         self._api_page = self._api_base = self._api_params = None
+
+    # ------------------------------------------------------- without a browser
+
+    def __enter__(self):
+        super().__enter__()
+        if self._use_direct:
+            self._start_direct()
+        return self
+
+    def __exit__(self, *exc):
+        if self._use_direct:
+            self._save_gateway()
+        if self._direct:
+            self._direct.close()
+            self._direct = None
+        return super().__exit__(*exc)
+
+    def _login_mark(self):
+        # which login the saved gateway session belongs to
+        try:
+            return hashlib.sha256(Path(self.storage_state_file).read_bytes()).hexdigest()
+        except (OSError, TypeError):
+            return None
+
+    def _start_direct(self):
+        try:
+            saved = json.loads(Path(_gateway_file).read_text(encoding="utf-8"))
+            if saved["login"] != self._login_mark():
+                return
+            self._refused = saved.get("refused") or 0
+            base, params = saved["base"], dict(saved["params"])
+            headers, cookies = dict(saved["headers"]), dict(saved["cookies"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        # the login goes to this address, so only ever anghami's own
+        if time.time() - self._refused < _retry_refused or not re.fullmatch(r"https://([\w-]+\.)*anghami\.com", str(base)):
+            return
+        self._api_base, self._api_params, self._api_headers, self._cookies = base, params, headers, cookies
+        self._direct = Sender("Anghami", self._parallel, self._pause, self._t(20000) / 1000, self.log)
+
+    def _save_gateway(self):
+        # only a run that had the page open knows anything new
+        if self._api_page is None or not self._api_params:
+            return
+        try:
+            cookies = {c["name"]: c["value"] for c in self._context.cookies([self._api_base])}
+            Path(_gateway_file).write_text(json.dumps({
+                "login": self._login_mark(), "refused": self._refused, "base": self._api_base, "params": self._api_params,
+                "headers": self._api_headers, "cookies": cookies}), encoding="utf-8")
+        except Exception as e:
+            self.log.debug("Couldn't save the Anghami gateway session: %s", e)
+
+    def _leave_direct(self, why, refused=False):
+        """the page does the rest of this run"""
+        self.log.info("Anghami: direct requests didn't work (%s), using the browser.", why)
+        if refused:
+            self._refused = time.time()
+        self._direct.close()
+        self._direct = None
+        self._api_params = None
+        self._open_api()
+
+    def _ask(self, build, change=False):
+        """[(status, text)] for the requests build() makes. change=True for an edit, which is never sent
+        again once anghami may have got it"""
+        if self._direct:
+            try:
+                return self._ask_direct(build(), change)
+            except DirectError as e:
+                self._leave_direct(e, getattr(e, "refused", False))
+        return self._fetch_many(self._api_page, build())
+
+    def _ask_direct(self, requests, change):
+        headers = {**self._api_headers, "cookie": "; ".join(f"{k}={v}" for k, v in self._cookies.items())}
+
+        def ask(request):
+            url, options = request
+            return self._direct.send(options.get("method", "GET"), url, {**headers, **options.get("headers", {})},
+                                     options.get("body"), once=change)
+        if change:
+            try:
+                out = [ask(requests[0])]
+                if out[0][0] == 429:
+                    self._direct.slow_down([out[0][1].get("retry-after")])
+                    out = [ask(requests[0])]
+            except net_errors as e:
+                raise RuntimeError(f"Anghami gave no answer: {e}") from e
+            if out[0][0] == 429:
+                raise self._direct.limited()
+        else:
+            out = self._direct.many(ask, requests)
+        # turned down, or answered with its bot check page. that one is for the browser
+        refused = [status in (403, 406) or text.lstrip()[:1] == "<" for status, _h, text in out]
+        if out and all(no or status in (0, 401) for no, (status, _h, _t) in zip(refused, out)):
+            error = DirectError(f"HTTP {out[0][0]}" if out[0][0] else out[0][2])
+            error.refused = any(refused)
+            raise error
+        return [(status, text) for status, _h, text in out]
 
     def _diagnose_failed_load(self, page, response, playlist_url):
         # AuthError or PlaylistNotFoundError when the page says which, else None
@@ -138,11 +246,15 @@ class AnghamiClient(bsc.BrowserClient):
         # loads a player page (the playlist when given) and takes the gateway address and session
         # params from the player's own requests. returns the playlist's numeric id
         is_gateway = lambda req: "/gateway.php" in req.url and "sid=" in req.url
+        if self._direct:
+            known_id = self._known_playlist_id(playlist_url) if playlist_url else None
+            if known_id or not playlist_url:
+                return known_id
         if self._api_page is None:
             self._api_page = self._context.new_page()
         page = self._api_page
         captured = []
-        handler = lambda req: captured.append(req.url) if is_gateway(req) else None
+        handler = lambda req: captured.append(req) if is_gateway(req) else None
         need_params = self._api_params is None
         if need_params:
             page.on("request", handler)
@@ -173,7 +285,8 @@ class AnghamiClient(bsc.BrowserClient):
                 if not captured:
                     raise self._diagnose_failed_load(page, response, target) or RuntimeError(
                         "the web player never called its gateway")
-                parts = urllib.parse.urlparse(captured[0])
+                parts = urllib.parse.urlparse(captured[0].url)
+                self._api_headers = {k: v for k, v in captured[0].all_headers().items() if k.lower() in _gateway_headers}
                 self._api_base = f"{parts.scheme}://{parts.netloc}"
                 self._api_params = {k: v for k, v in urllib.parse.parse_qsl(parts.query) if k in self._api_param_keys}
             return playlist_id
@@ -185,26 +298,30 @@ class AnghamiClient(bsc.BrowserClient):
         return f"{self._api_base}{path}?{urllib.parse.urlencode({**self._api_params, **params})}"
 
     def _gateway(self, params, post=False, path="/gateway.php"):
-        # from inside the player page so it carries its cookies and origin, from outside it's HTTP 406
-        if post:
-            request = (self._gateway_url({}, path), {
-                "credentials": "include", "method": "POST", "body": urllib.parse.urlencode(params),
-                "headers": {"content-type": "application/x-www-form-urlencoded;charset=UTF-8"}})
-        else:
-            request = (self._gateway_url(params, path), {"credentials": "include"})
-        status, text = self._fetch_many(self._api_page, [request])[0]
+        # from inside the player page it carries its cookies and origin. see _ask for without one
+        def build():
+            if post:
+                return [(self._gateway_url({}, path), {
+                    "credentials": "include", "method": "POST", "body": urllib.parse.urlencode(params),
+                    "headers": {"content-type": "application/x-www-form-urlencoded;charset=UTF-8"}})]
+            return [(self._gateway_url(params, path), {"credentials": "include"})]
+        status, text = self._ask(build, change=post)[0]
         if status != 200:
             raise RuntimeError(f"{params.get('type', path)} returned HTTP {status}")
         data = json.loads(text)
         if isinstance(data, dict) and data.get("error"):
             err = data["error"]
+            if self._direct:  # maybe only the saved session is old, the page gets a new one
+                self._leave_direct(err.get("message", err) if isinstance(err, dict) else err)
+                return self._gateway(params, post, path)
             raise RuntimeError(f"{params.get('type', path)} failed: {err.get('message', err) if isinstance(err, dict) else err}")
         return data
 
     def _gateway_many(self, calls):
         """several GET calls [(params, path)] side by side, None for any that failed"""
-        raw = self._fetch_many(self._api_page, [(self._gateway_url(params, path), {"credentials": "include"})
-                                              for params, path in calls])
+        if not calls:
+            return []
+        raw = self._ask(lambda: [(self._gateway_url(params, path), {"credentials": "include"}) for params, path in calls])
         results = []
         for (params, path), (status, text) in zip(calls, raw):
             try:
@@ -304,7 +421,9 @@ class AnghamiClient(bsc.BrowserClient):
             raise
         except Exception as e:
             self.log.info("Anghami API read failed (%s), reading the page instead.", e)
+            self.read_gap = None
             return self._get_playlist_tracks_dom(playlist_url)
+        self.read_gap = 0
         if not missing:
             return tracks
         # a song or two the api leaves out (one that's no longer available, say) used to throw the
@@ -316,8 +435,14 @@ class AnghamiClient(bsc.BrowserClient):
         _pairs, page_only, _api_only = match_pairs(page_tracks, tracks)
         if len(page_only) > missing:
             # the page and the api disagree more than the gap explains: the page's list is the full one
-            return page_tracks
-        return tracks + page_only
+            found = page_tracks
+        else:
+            found = tracks + page_only
+        # one or two that neither has are songs anghami took down, not a bad read
+        total = len(tracks) + missing
+        gap = max(0, total - len(found))
+        self.read_gap = gap if gap > max(2, total // 50) else 0
+        return found
 
     def _get_playlist_tracks_dom(self, playlist_url):
         page = self._context.new_page()

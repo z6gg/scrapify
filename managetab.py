@@ -19,6 +19,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 import accent as gradient
+import fonts
 import manage
 from browsersessioncommon import AuthError
 from activityfeed import rtl_words
@@ -318,6 +319,7 @@ class SongList(ttk.Frame):
 
     def _fit(self, text, font, width):
         # the text cut to width with an ellipsis, measured once per text and width
+        font = fonts.fitting(text, font, 1)
         key = (text, str(font), width)
         if key in self._fit_cache:
             return self._fit_cache[key]
@@ -396,15 +398,16 @@ class SongList(ttk.Frame):
             if self.show_playlist and room_left > 50:
                 name = self._fit(row["playlist"]["name"] or "Untitled", self.small_font, min(120, room_left))
                 if name:
-                    c.create_text(right, mid, text=rtl_words(name), fill=p["muted"], font=self.small_font, anchor="e")
-                    right -= self.small_font.measure(name) + 12
+                    c.create_text(right, mid, text=rtl_words(name), fill=p["muted"],
+                                  font=fonts.fitting(name, self.small_font, 1), anchor="e")
+                    right -= fonts.fitting(name, self.small_font, 1).measure(name) + 12
             # the title over the artist
             nx = tx + song_thumb_size + 10
             room = right - nx
             c.create_text(nx, mid - 9, text=rtl_words(self._fit(track.get("title") or "?", self.title_font, room)),
-                          fill=p["fg"], font=self.title_font, anchor="w")
+                          fill=p["fg"], font=fonts.fitting(track.get("title"), self.title_font, 1), anchor="w")
             c.create_text(nx, mid + 10, text=rtl_words(self._fit(track.get("artist") or "", self.artist_font, room)),
-                          fill=p["muted"], font=self.artist_font, anchor="w")
+                          fill=p["muted"], font=fonts.fitting(track.get("artist"), self.artist_font, 1), anchor="w")
         if self.insert_at is not None:
             y = self.insert_at * song_row_height - self.top
             gradient.hline(c, 6, width - 6, y, 3)
@@ -558,6 +561,7 @@ class PlatformPane(ttk.Frame):
         self.tree.bind("<F2>", lambda e: self._on_current(self.tab.rename_playlist))
         self.tree.bind("<Delete>", lambda e: self._on_current(self.tab.delete_playlist))
         self.current = None  # the playlist last clicked, for F2 and Delete
+        self.tree.tag_configure("arabic", font=self.tab.app.arabic_list_font)
         self.tree.tag_configure("readonly", foreground="#8a8a8a")
         self.tree.tag_configure("drop", background=gradient.SOLID, foreground="#ffffff")
 
@@ -649,7 +653,9 @@ class PlatformPane(ttk.Frame):
     def tags_for(self, p):
         # a ticked playlist is a highlighted row, there's no box to tick
         tags = () if p.get("editable") else ("readonly",)
-        return tags + (("on",) if p["url"] in self.checked else ())
+        arabic, on = fonts.has_arabic(title_of(p)), p["url"] in self.checked
+        look = ("arabic_on" if arabic else "on",) if on else ("arabic",) if arabic else ()
+        return tags + look
 
     def _insert_playlist(self, p):
         count = "" if p.get("count") is None else str(p["count"])
@@ -1234,7 +1240,6 @@ class ManageTab(ttk.Frame):
         panes.bind("<B1-Motion>", self._sash_drag)
         panes.bind("<ButtonRelease-1>", self._sash_release)
         self._sash = None
-        self._busy_count = 0
         self._tick_busy()
 
     def _sash_press(self, event):
@@ -1323,6 +1328,7 @@ class ManageTab(ttk.Frame):
         if busy and not self.progress.winfo_ismapped():
             self.progress.pack(side="right")
             self.progress.start(12)
+            self.app._start_bars()
         elif not busy and self.progress.winfo_ismapped():
             self.progress.stop()
             self.progress.pack_forget()
@@ -1355,6 +1361,7 @@ class ManageTab(ttk.Frame):
             pane.songs.set_colors(bg, fg, muted, border, select_bg, hover, selected_row)
             pane.tree.tag_configure("drop", background=gradient.SOLID, foreground="#ffffff")
             pane.tree.tag_configure("on", background=selected_row, font=("Segoe UI", 10, "bold"))
+            pane.tree.tag_configure("arabic_on", background=selected_row, font=self.app.arabic_list_bold)
         self.tick_colors = (select_bg, bg)
         page = self.app._colors.get("bg", "#fafafa") if isinstance(getattr(self.app, "_colors", None), dict) else bg
         self.shortcuts.set_colors(dark, page=page, card=bg, fg=fg, muted=muted, border=border, accent=select_bg)

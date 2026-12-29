@@ -49,6 +49,7 @@ subprocess.run([sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "
                 "--name", "Scrapify", "--distpath", os.path.dirname(app_dir),
                 "--workpath", os.path.join(build_dir, "pyinstaller"), "--specpath", build_dir,
                 "--version-file", version_info, "--icon", icon, "--add-data", f"{icon}{os.pathsep}.",
+                "--add-data", f"{os.path.join(here, 'assets', 'fonts')}{os.pathsep}assets/fonts",
                 "--collect-data", "sv_ttk",  # its tcl theme files
                 "--exclude-module", "numpy",  # pillow and rapidfuzz pull it in, nothing here uses it
                 "gui.py"], check=True)

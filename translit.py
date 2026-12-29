@@ -9,7 +9,6 @@ unrelated names, per letter: around 1 or more for a spelling of the same words, 
 pure python and a few thousand numbers, so it runs anywhere scrapify does
 """
 
-import math
 import re
 import unicodedata
 from functools import lru_cache
@@ -69,7 +68,6 @@ def similarity(arabic, latin):
     prev[0] = 0.0
     for j in range(1, n + 1):
         prev[j] = prev[j - 1] + ins.get(l[j - 1], floor)
-    prev2 = None
     for i in range(1, m + 1):
         ca = a[i - 1]
         cur = [neg] * (n + 1)
@@ -92,7 +90,7 @@ def similarity(arabic, latin):
                     if v > best:
                         best = v
             cur[j] = best
-        prev2, prev = prev, cur
+        prev = cur
     joint = prev[n]
     null = sum(null_ar.get(c, floor) for c in a) + sum(null_la.get(c, floor) for c in l)
     return (joint - null) / (m + n)

@@ -40,6 +40,8 @@ from main import load_config, save_config
 import activityfeed
 import managetab
 import choices
+import choicesdialog
+import fonts
 import songlinks
 import titlebar
 import updater
@@ -478,10 +480,14 @@ class BusyBar(ttk.Progressbar):
     """the moving bar shown while something is loading, right after the label or button that says
     what. start() and stop() can overlap (a check and a download, say): it shows until the last stop"""
 
+    going = set()
+    on_start = None  # set by the app, to move the bars' color while any is going
+
     def __init__(self, anchor, length=80):
         super().__init__(anchor.master, mode="indeterminate", length=length)
         self.anchor = anchor
         self._count = 0
+        self.bind("<Destroy>", lambda e: BusyBar.going.discard(self))  # a window closed mid load
 
     def start(self, interval=12):
         self._count += 1
@@ -495,6 +501,9 @@ class BusyBar(ttk.Progressbar):
             self.grid(row=info["row"], column=int(info["column"]) + int(info.get("columnspan", 1)),
                       sticky="w", padx=(gap_status, 8))
         super().start(interval)
+        BusyBar.going.add(self)
+        if BusyBar.on_start:
+            BusyBar.on_start()
 
     def stop(self):
         if self._count == 0:
@@ -503,6 +512,7 @@ class BusyBar(ttk.Progressbar):
         if self._count:
             return
         super().stop()
+        BusyBar.going.discard(self)
         if self.winfo_manager() == "pack":
             self.pack_forget()
         elif self.winfo_manager() == "grid":
@@ -537,6 +547,8 @@ class SongChecklist(ttk.LabelFrame):
         self.tree.heading("song", text="Song")
         self.tree.column("mark", width=70, stretch=False, anchor="center")
         self.tree.column("song", width=260, anchor="w")
+        self.arabic_font = fonts.arabic(tkfont.Font(family="Segoe UI", size=10), 1)
+        self.tree.tag_configure("arabic", font=self.arabic_font)
         scrollbar = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -575,7 +587,8 @@ class SongChecklist(ttk.LabelFrame):
                 continue
             shown += 1
             label = f"{track['title']} - {track['artist']}" if track.get("artist") else track["title"]
-            item = self.tree.insert("", "end", values=(self._mark(track), activityfeed.rtl_words(label)))
+            item = self.tree.insert("", "end", values=(self._mark(track), activityfeed.rtl_words(label)),
+                                    tags=("arabic",) if fonts.has_arabic(label) else ())
             self.rows[item] = track
         if query:
             self.status_var.set(f"{shown} of {len(self.cached_tracks)} songs match.")
@@ -616,6 +629,11 @@ class ScrapifyApp:
                 pass
         root.geometry("760x560")
         root.minsize(640, 480)
+        # arabic rows in the lists, and the row height that fits them
+        base = tkfont.Font(family="Segoe UI", size=10)
+        self.arabic_list_font = fonts.arabic(base, 1)
+        self.arabic_list_bold = fonts.arabic(tkfont.Font(family="Segoe UI", size=10, weight="bold"), 1)
+        self._list_row = max(28, self.arabic_list_font.metrics("linespace") + 2)
 
         self.config = load_config()
         self.settings = load_settings()
@@ -710,7 +728,7 @@ class ScrapifyApp:
         icon = self._title_icon()
         self._logo = chrome.logo(self.root, icon) if icon is not None else None
         self._name = chrome.title_text(self.root, app_name)
-        self._name_fit = None  # (room, font, its width), worked out in _do_layout_chrome
+        self._name_fit = None  # its font, worked out in _do_layout_chrome
         self._caption_buttons = chrome.caption_buttons(self.root)
         # positions come from the real layout, which only exists once the window is on screen
         notebook.bind("<Configure>", lambda e: self._layout_chrome(), add="+")
@@ -869,8 +887,8 @@ class ScrapifyApp:
                 body = 10
             font = tkfont.Font(root=self.root, family=family, size=body + 1)
             self._name.configure(font=font)
-            self._name_fit = (None, font, font.measure(app_name))
-        _room, font, name_w = self._name_fit
+            self._name_fit = font
+        font = self._name_fit
         # its capitals' middle on the line, like the tab labels' letters
         cap = cap_height_ratio * int(font.cget("size")) * float(self.root.tk.call("tk", "scaling"))
         # right after the logo: its artwork ends, then a 14px gap to the name
@@ -1243,7 +1261,7 @@ class ScrapifyApp:
     def _build_pairs_menu(self):
         # right click on a pair: what the buttons under the list do, for that pair. a native menu, so
         # it follows the dark or light theme like the tray's (sysutil.set_menu_theme)
-        menu = self._pairs_menu = tk.Menu(self.root, tearoff=0)
+        menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="Edit...", command=self._edit_pair_dialog)
         menu.add_command(label="Exclude Songs...", command=self._exclude_songs_dialog)
         menu.add_command(label="Remove", command=self._remove_selected_pair)
@@ -1276,7 +1294,8 @@ class ScrapifyApp:
                 event.x_root, event.y_root, event.y = self.pairs_tree.winfo_rootx() + 20, self.pairs_tree.winfo_rooty() + 30, -1
             show(event)
             return "break"
-        self.pairs_tree.bind("<App>", from_keyboard)
+        if sysutil.on_windows:  # tk has no such key elsewhere
+            self.pairs_tree.bind("<App>", from_keyboard)
         self.pairs_tree.bind("<Shift-F10>", from_keyboard)
 
     def _add_pair_dialog(self):
@@ -1299,9 +1318,18 @@ class ScrapifyApp:
             for key in ("manual_pair_names", "automation_pair_names"):
                 if key in self.config:
                     self.config[key] = [pair["name"] if n == old["name"] else n for n in self.config[key]]
-        self.config["playlist_pairs"][index] = pair
+            choices.pair_changed(old["name"], pair["name"])
+        self._replace_pair(old["name"], pair)
         self._save_config()
         self._reload_pairs_tree()
+
+    def _replace_pair(self, name, pair):
+        # by name: a sync finishing while a dialog was open has read the pairs again
+        pairs = self.config["playlist_pairs"]
+        for i, p in enumerate(pairs):
+            if p["name"] == name:
+                pairs[i] = pair
+                return
 
     def _remove_selected_pair(self):
         index = self._selected_pair_index("remove")
@@ -1314,6 +1342,7 @@ class ScrapifyApp:
         for key in ("manual_pair_names", "automation_pair_names"):
             if key in self.config:
                 self.config[key] = [n for n in self.config[key] if n != name]
+        choices.pair_changed(name)
         self._save_config()
         self._reload_pairs_tree()
 
@@ -1351,6 +1380,10 @@ class ScrapifyApp:
             for platform in platform_names:
                 pair[f"excluded_{platform}"] = sorted(excluded[platform])
                 pair[f"cached_{platform}_tracks"] = cached[platform]
+            now = next((p for p in self.config["playlist_pairs"] if p["name"] == pair["name"]), None)
+            if now is not None:  # a link a sync has filled in meanwhile stays
+                links = {k: now.get(k) or pair.get(k, "") for k in ("spotify_playlist_url", "anghami_playlist_url")}
+                self._replace_pair(pair["name"], {**pair, **links})
             self._save_config()
             win.destroy()
 
@@ -1557,8 +1590,9 @@ class ScrapifyApp:
         ttk.Label(head, text="Activity", font="SunValleyBodyStrongFont" if sv_ttk else None).pack(side="left")
         ttk.Button(head, text="Open Sync Log", command=self._open_sync_log).pack(side="right")
         ttk.Button(head, text="Clear", command=lambda: self.feed.clear()).pack(side="right", padx=(0, gap_controls))
-        self.feed = activityfeed.ActivityFeed(self.sync_tab, on_answer=self._answer_question,
-                                              on_sync_now=self._sync_answered, on_link=self._link_song)
+        self.feed = activityfeed.ActivityFeed(self.sync_tab, on_answer=self._answer_questions,
+                                              on_sync_now=self._sync_answered, on_link=self._link_song,
+                                              on_choices=self._show_choices)
         self.feed.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         scrollbar = ttk.Scrollbar(self.feed.text)
         self.feed.attach_scrollbar(scrollbar)
@@ -1566,6 +1600,8 @@ class ScrapifyApp:
         self._answered = []  # (pair, platform) answered since their last sync
         self._questions_mtime = None
         self._question_ids = None
+        self._choices_window = None
+        self._held_told = set()
         self._refresh_questions(notify=False)
 
     # ------------------------------------------------------------ questions
@@ -1582,20 +1618,51 @@ class ScrapifyApp:
                          "answer. Scrapify wasn't sure they're the same song.", kind="ask")
         self._question_ids = ids
         self.feed.set_pending(pending, len(self._answered))
+        if self._choices_window is not None and self._choices_window.winfo_exists():
+            self._choices_window.reload()
 
-    def _answer_question(self, question_id, same):
+    def _answer_questions(self, items, how):
+        """how is "yes", "no" or "ignore", see choices.answer"""
         try:
-            item = choices.answer(question_id, same)
+            choices.answer(items, how)
         except OSError as e:
             messagebox.showerror(app_name, f"Couldn't save the answer:\n{e}")
             return
-        if item:
-            self._answered.append((item["pair"], item["service"]))
-            logging.getLogger("main").info("Answered: '%s - %s' is %s '%s - %s' on %s", item["source"].get("title"),
-                                           item["source"].get("artist"), "the same as" if same else "not",
-                                           item["candidate"].get("title"), item["candidate"].get("artist"),
-                                           item["service"], extra={"feed": False})
+        for item in items:
+            song = "'%s - %s'" % (item["source"].get("title"), item["source"].get("artist"))
+            if how == "ignore":
+                what = f"Ignored: {song}, not looked for on {item['service']} anymore"
+            else:
+                self._answered.append((item["pair"], item["service"]))
+                what = (f"Answered: {song} is {'the same as' if how == 'yes' else 'not'} "
+                        f"'{item['candidate'].get('title')} - {item['candidate'].get('artist')}' on {item['service']}")
+            logging.getLogger("main").info("%s", what, extra={"feed": False})
         self._refresh_questions(notify=False)
+
+    def _show_choices(self):
+        if self._choices_window is not None and self._choices_window.winfo_exists():
+            self._choices_window.lift()
+            self._choices_window.focus_force()
+            return
+        self._choices_window = choicesdialog.ChoicesWindow(self, self._choices_changed)
+
+    def _choices_changed(self, items, answered):
+        if answered:
+            self._answered += [(i["pair"], i["service"]) for i in items]
+        self._questions_mtime = self._mtime(choices.choices_file)  # the window reloads itself
+        self.feed.set_pending(choices.pending(), len(self._answered))
+
+    def _answers_synced(self, direction, pair_names, summary):
+        # what a finished sync has used no longer needs one
+        failed = {e["pair"] for e in summary["errors"]}
+        if summary["busy"] or summary["missing_sessions"] or summary["missing_chromium"]:
+            return
+        service = platform_names[sync_main.directions[direction][1]]
+        left = [(p, s) for p, s in self._answered
+                if s != service or p in failed or (pair_names is not None and p not in pair_names)]
+        if left != self._answered:
+            self._answered = left
+            self._refresh_questions(notify=False)
 
     def _link_song(self, service, pair, key, source):
         """asks for the link of a song scrapify can't find on service, reads which song it is and keeps
@@ -1613,8 +1680,9 @@ class ScrapifyApp:
             name += f" - {source['artist']}"
         ttk.Label(dialog, text=f"The link to this song on {service}:", wraplength=480, justify="left").grid(
             row=0, column=0, sticky="w", padx=8, pady=(6, 0))
-        ttk.Label(dialog, text=activityfeed.rtl_words(name), font="SunValleyBodyStrongFont" if sv_ttk else None, wraplength=480,
-                  justify="left").grid(row=1, column=0, sticky="w", padx=8, pady=(2, 6))
+        strong = "SunValleyBodyStrongFont" if sv_ttk else None
+        ttk.Label(dialog, text=activityfeed.rtl_words(name), wraplength=480, justify="left",
+                  font=self.arabic_list_bold if fonts.has_arabic(name) else strong).grid(row=1, column=0, sticky="w", padx=8, pady=(2, 6))
         link = tk.StringVar()
         try:
             clip = self.root.clipboard_get().strip()
@@ -1699,13 +1767,14 @@ class ScrapifyApp:
         for pair, platform in self._answered:
             groups.setdefault(platform, set()).add(pair)
         names = {p["name"] for p in self.config["playlist_pairs"]}
-        self._answered = []
+        self._answered = [a for a in self._answered if a[0] in names]  # not for pairs that are gone
         self._refresh_questions(notify=False)
 
         def run():
             for platform, pairs in groups.items():
                 direction = "spotify_to_anghami" if platform == "Anghami" else "anghami_to_spotify"
-                self._run_sync(direction, sorted(pairs & names), True)
+                if pairs & names:
+                    self._run_sync(direction, sorted(pairs & names), True)
         threading.Thread(target=run, daemon=True).start()
 
     def _open_sync_log(self):
@@ -1755,6 +1824,10 @@ class ScrapifyApp:
     def _confirm_create(self, pair_name, label):
         return self._ask_yes_no(f"{app_name} - {pair_name}", f"{label} playlist not found, would you like to create one?")
 
+    def _confirm_remove(self, pair_name, label, count, total):
+        return self._ask_yes_no(f"{app_name} - {pair_name}", f"This sync would remove {count} of the {total} songs on "
+                                f"{label}, because they're no longer in the other playlist.\n\nRemove them?")
+
     def _run_sync(self, direction, pair_names=None, interactive=False):
         # interactive: someone clicked for it, so it may stop and ask. automatic runs never do and
         # report problems in the log and the tray instead of popups
@@ -1771,12 +1844,12 @@ class ScrapifyApp:
                 self._ui(button.config, {"state": "disabled"})
             self._notify(f"Sync started ({label}).")
             summary = sync_main.main(direction=direction, pair_names=pair_names,
-                                     confirm_create=self._confirm_create if interactive else None)
+                                     confirm_create=self._confirm_create if interactive else None,
+                                     confirm_remove=self._confirm_remove if interactive else None)
             self._ui(self._reload_config)  # the sync may have saved a new playlist link
             self._ui(self._report_sync_summary, summary, interactive)
             self._notify(f"Sync finished ({label}).")
-            if pair_names:
-                self._answered = [(p, s) for p, s in self._answered if p not in pair_names]
+            self._ui(self._answers_synced, direction, pair_names, summary)
         except Exception as e:
             self.log_queue.put(f"Sync crashed: {e}")
             self._ui(messagebox.showerror, app_name, f"Sync crashed:\n{e}\n\nThe log below has details.")
@@ -1832,6 +1905,12 @@ class ScrapifyApp:
             return
         if summary.get("missing_chromium"):
             self._refresh_chromium_status()
+        if not interactive:
+            for held in summary["held"]:
+                told = (held["pair"], held["count"])
+                if told not in self._held_told:  # not again on every automatic sync
+                    self._held_told.add(told)
+                    self._notify(f"{held['pair']}: {held['message']}", always=True)
         for problem in self._summary_problems(summary):
             if interactive:
                 messagebox.showerror(app_name, problem)
@@ -1869,8 +1948,9 @@ class ScrapifyApp:
             except Exception:
                 pass  # a bad record must never stop the feed
         if changed:
-            self.feed.render()
-        self.root.after(150, self._poll_log_queue)
+            self.feed.render(top_only=True)
+        # often enough to feel live while something runs, rarely while nothing does
+        self.root.after(150 if changed or self.sync_lock.locked() else 500, self._poll_log_queue)
 
     # --------------------------------------------------------- automation tab
 
@@ -2206,8 +2286,9 @@ class ScrapifyApp:
         ttk.Label(box, text="Judgement:").pack(anchor="w", padx=8, pady=(0, 0))
         self.match_mode_var = tk.StringVar(value=self.config.get("match_mode", "automatic"))
         for value, label, note in (
-                ("automatic", "Automatic", "Scrapify decides every song by itself."),
-                ("semi", "Semi-automatic", "Asks you on the Sync tab about songs it's unsure of or can't find."
+                ("automatic", "Automatic", "Scrapify decides every song by itself. Songs it can't find are listed on the"
+                                           " Sync tab, to give a link or ignore."),
+                ("semi", "Semi-automatic", "Also asks you on the Sync tab about songs it's unsure of."
                                            " Unanswered ones never hold up a sync."),
         ):
             ttk.Radiobutton(box, text=label, value=value, variable=self.match_mode_var,
@@ -2870,7 +2951,7 @@ class ScrapifyApp:
         # with our own title bar the window is the tab strip's grey around the tab pages, like a browser
         self.root.configure(bg=p["chrome"] if chrome else p["bg"])
         style.configure("Muted.TLabel", foreground=p["muted"])
-        style.configure("Treeview", rowheight=28)
+        style.configure("Treeview", rowheight=self._list_row)
         self._gradient_buttons()
         self._gradient_accents(dark)
         self._animate_bars(dark)
@@ -3095,16 +3176,22 @@ class ScrapifyApp:
         style.layout(name, swap(style.layout(base)))
         return name
 
-    def _animate_bars(self, dark, step=0):
-        """Steps the progress bars' color around the green to purple loop, a frame every 45 ms."""
-        theme = "sv_dark" if dark else "sv_light"
+    def _animate_bars(self, dark):
+        """Steps the progress bars' color around the green to purple loop, a frame every 45 ms while
+        one is moving."""
         self._bar_dark = dark
+        self._bar_step = 0
+        BusyBar.on_start = self._start_bars
+        self._start_bars()
+
+    def _start_bars(self):
         if getattr(self, "_bar_timer", None) is None:
-            self._bar_step = 0
             self._bar_timer = self.root.after(45, self._tick_bars)
 
     def _tick_bars(self):
         self._bar_timer = None
+        if not BusyBar.going and not self.manage.progress.winfo_ismapped():
+            return
         try:
             if self.root.state() not in ("withdrawn", "iconic") and self.root.winfo_viewable():
                 entry = getattr(self, "_bar_frames", {}).get("sv_dark" if self._bar_dark else "sv_light")
@@ -3180,7 +3267,6 @@ class ScrapifyApp:
         the client area is a rounded panel in the page color, its corners in the row's grey.
         """
         style, p = ttk.Style(self.root), sv_colors[dark]
-        theme = "sv_dark" if dark else "sv_light"
         try:
             if "Rounded.Notebook.client" not in style.element_names():
                 from PIL import Image, ImageDraw, ImageTk
@@ -3613,6 +3699,7 @@ def main():
         return
     if not _acquire_single_instance():
         return
+    fonts.load()
     root = tk.Tk()
     # a plain click shouldn't leave a dotted focus ring on buttons and checkboxes
     for widget in ("TButton", "TCheckbutton", "TRadiobutton", "TMenubutton"):
